@@ -37,6 +37,9 @@ jobs:
           # No Xcode 26 o compilador Metal é um componente separado.
           xcodebuild -downloadComponent MetalToolchain || true
 
+      - name: Corrigir o ícone do Watch que falta no repositório
+        run: cp iOS/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png Watch/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+
       - name: Tirar o app do Watch do projeto
         if: matrix.variant == 'iOS'
         run: |
@@ -47,6 +50,9 @@ jobs:
           s = p.read_text()
           s2 = re.sub(r"\n    dependencies:\n      - target: PulsrWatch\n", "\n", s)
           assert s2 != s, "bloco de dependência do Watch não encontrado"
+          s3 = s2.replace("        PulsrWatch: all\n", "")
+          assert s3 != s2, "PulsrWatch não encontrado no scheme"
+          s2 = s3
           p.write_text(s2)
           EOF
           xcodegen generate
@@ -66,8 +72,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY= \
-            build | tee xcodebuild.log | grep -E 'error:|warning: .*Metal|BUILD (SUCCEEDED|FAILED)' || true
-          test -d build/Build/Products/Release-iphoneos/Pulsr.app
+            build > xcodebuild.log 2>&1 || { grep -E 'error:' xcodebuild.log; exit 1; }
+          grep -E 'BUILD SUCCEEDED' xcodebuild.log
 
       - name: Assinar ad-hoc com os entitlements e empacotar
         run: |
