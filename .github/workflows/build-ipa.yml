@@ -1,0 +1,115 @@
+name: Build IPA (sideload)
+
+# Compila o Pulsr sem assinatura de verdade (só ad-hoc, com os entitlements)
+# e publica dois IPAs num release "sideload":
+#   Pulsr-iOS.ipa        só o app do iPhone (recomendado para a AltStore)
+#   Pulsr-com-Watch.ipa  com o app do Apple Watch embutido
+# A AltStore re-assina o IPA com o Apple ID na hora de instalar.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "README.md"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [iOS, com-Watch]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Escolher Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+          # No Xcode 26 o compilador Metal é um componente separado.
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Tirar o app do Watch do projeto
+        if: matrix.variant == 'iOS'
+        run: |
+          brew install xcodegen
+          python3 - <<'EOF'
+          import re, pathlib
+          p = pathlib.Path("project.yml")
+          s = p.read_text()
+          s2 = re.sub(r"\n    dependencies:\n      - target: PulsrWatch\n", "\n", s)
+          assert s2 != s, "bloco de dependência do Watch não encontrado"
+          p.write_text(s2)
+          EOF
+          xcodegen generate
+
+      - name: Compilar
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Pulsr.xcodeproj \
+            -scheme Pulsr \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            BUNDLE_ID_PREFIX=io.github.pulsr \
+            DEVELOPMENT_TEAM= \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            build | tee xcodebuild.log | grep -E 'error:|warning: .*Metal|BUILD (SUCCEEDED|FAILED)' || true
+          test -d build/Build/Products/Release-iphoneos/Pulsr.app
+
+      - name: Assinar ad-hoc com os entitlements e empacotar
+        run: |
+          APP=build/Build/Products/Release-iphoneos/Pulsr.app
+          ls "$APP"
+          if [ -d "$APP/Watch/PulsrWatch.app" ]; then
+            codesign -f -s - --entitlements Watch/PulsrWatch.entitlements "$APP/Watch/PulsrWatch.app"
+          fi
+          codesign -f -s - --entitlements iOS/Resources/Pulsr.entitlements "$APP"
+          codesign -d --entitlements - "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry "../Pulsr-${{ matrix.variant }}.ipa" Payload)
+          ls -la Pulsr-*.ipa
+
+      - name: Guardar log se falhar
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log-${{ matrix.variant }}
+          path: xcodebuild.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pulsr-${{ matrix.variant }}
+          path: Pulsr-${{ matrix.variant }}.ipa
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Pulsr-*
+          merge-multiple: true
+      - name: Publicar no release "sideload"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete sideload --yes --cleanup-tag 2>/dev/null || true
+          gh release create sideload Pulsr-*.ipa \
+            --target "${{ github.sha }}" \
+            --title "Pulsr para sideload (${GITHUB_SHA::7})" \
+            --notes "IPAs sem assinatura para instalar pela AltStore. Commit ${GITHUB_SHA}."
